@@ -1,0 +1,200 @@
+name: 'BCOS v2 Scan'
+description: 'Run Beacon Certified Open Source verification on any repository'
+author: 'RustChain'
+branding:
+  icon: 'check-shield'
+  color: 'green'
+
+inputs:
+  tier:
+    description: 'Scan tier (L0, L1, L2)'
+    required: false
+    default: 'L0'
+  reviewer:
+    description: 'Human reviewer name (required for L2)'
+    required: false
+    default: ''
+  node-url:
+    description: 'RustChain node URL for attestation anchoring'
+    required: false
+    default: 'https://50.28.86.131'
+
+outputs:
+  trust_score:
+    description: 'BCOS trust score (0-100)'
+    value: ${{ steps.scan.outputs.trust_score }}
+  cert_id:
+    description: 'BCOS certificate ID (BLAKE2b hash)'
+    value: ${{ steps.scan.outputs.cert_id }}
+  tier_met:
+    description: 'Whether the scanned tier threshold was met'
+    value: ${{ steps.scan.outputs.tier_met }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      shell: bash
+      run: |
+        if ! command -v python3 &> /dev/null; then
+          apt-get update && apt-get install -y python3 python3-pip curl
+        fi
+        pip3 install requests --quiet
+
+    - name: Download BCOS engine
+      shell: bash
+      run: |
+        curl -sL https://raw.githubusercontent.com/Scottcjn/Rustchain/main/tools/bcos_engine.py -o bcos_engine.py
+
+    - name: Run BCOS scan
+      id: scan
+      shell: bash
+      env:
+        INPUT_TIER: ${{ inputs.tier }}
+        INPUT_REVIEWER: ${{ inputs.reviewer }}
+        GITHUB_TOKEN: ${{ github.token }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        GITHUB_EVENT_NAME: ${{ github.event_name }}
+        GITHUB_SHA: ${{ github.sha }}
+        GITHUB_EVENT_PATH: ${{ github.event_path }}
+        NODE_URL: ${{ inputs.node-url }}
+      run: |
+        set -e
+        TIER="${INPUT_TIER:-L0}"
+        REVIEWER="${INPUT_REVIEWER:-}"
+        
+        echo "Running BCOS scan (tier=$TIER)..."
+        python3 bcos_engine.py . --tier "$TIER" --reviewer "$REVIEWER" --json > bcos_report.json 2>&1 || true
+        
+        TRUST_SCORE=$(python3 -c "
+import json
+try:
+    with open('bcos_report.json') as f:
+        r = json.load(f)
+    print(r.get('trust_score', 0))
+except:
+    print(0)
+")
+        
+        CERT_ID=$(python3 -c "
+import json
+try:
+    with open('bcos_report.json') as f:
+        r = json.load(f)
+    print(r.get('cert_id', 'none'))
+except:
+    print('none')
+")
+        
+        THRESHOLDS='{\"L0\":40,\"L1\":60,\"L2\":80}'
+        THRESHOLD=$(python3 -c "print({'L0':40,'L1':60,'L2':80}.get('$TIER', 40))")
+        TIER_MET=$(python3 -c "print('true' if $TRUST_SCORE >= $THRESHOLD else 'false')")
+        
+        echo "trust_score=$TRUST_SCORE" >> $GITHUB_OUTPUT
+        echo "cert_id=$CERT_ID" >> $GITHUB_OUTPUT
+        echo "tier_met=$TIER_MET" >> $GITHUB_OUTPUT
+        
+        echo "BCOS Trust Score: $TRUST_SCORE/100 — Tier $TIER Met: $TIER_MET"
+        
+        # Post PR comment if this is a PR
+        if [ "$GITHUB_EVENT_NAME" = "pull_request" ] && [ -n "$GITHUB_TOKEN" ]; then
+          PR_NUMBER=$(python3 -c "
+import json, os
+try:
+    with open(os.environ['GITHUB_EVENT_PATH']) as f:
+        e = json.load(f)
+    print(e.get('pull_request', {}).get('number') or e.get('issue', {}).get('number') or '')
+except:
+    print('')
+")
+          if [ -n "$PR_NUMBER" ]; then
+            BADGE=$(python3 -c "print('✅' if '$TIER_MET' == 'true' else '❌')")
+            python3 << PYEOF
+import json, subprocess, os
+
+with open('bcos_report.json') as f:
+    r = json.load(f)
+
+score = r.get('trust_score', 0)
+cert_id = r.get('cert_id', 'none')
+lc = r.get('license_compliance', {}).get('score', 0)
+vc = r.get('vulnerability_scan', {}).get('score', 0)
+sa = r.get('static_analysis', {}).get('score', 0)
+sbom = r.get('sbom_completeness', {}).get('score', 0)
+dep = r.get('dependency_freshness', {}).get('score', 0)
+te = r.get('test_evidence', {}).get('score', 0)
+ra = r.get('review_attestation', {}).get('score', 0)
+tier = os.environ['INPUT_TIER']
+tier_met = '$TIER_MET'
+badge = '✅' if tier_met == 'true' else '❌'
+tier_name = 'PASSED' if tier_met == 'true' else 'FAILED'
+
+comment = f"""## 🛡️ BCOS v2 Scan Results
+
+{badge} **Trust Score: {score}/100** — Tier `{tier}` {tier_name}
+
+### Score Breakdown
+| Category | Score |
+|----------|-------|
+| License Compliance | {lc}/20 |
+| Vulnerability Scan | {vc}/25 |
+| Static Analysis | {sa}/20 |
+| SBOM Completeness | {sbom}/10 |
+| Dependency Freshness | {dep}/5 |
+| Test Evidence | {te}/10 |
+| Review Attestation | {ra}/10 |
+
+**Certificate ID:** `{cert_id}`
+
+| Tier | Threshold | Result |
+|------|-----------|--------|
+| L0 | 40 | {'✅' if score >= 40 else '❌'} |
+| L1 | 60 | {'✅' if score >= 60 else '❌'} |
+| L2 | 80 + human review | {'✅' if score >= 80 else '❌'} |
+
+_BCOS v2 — Beacon Certified Open Source · [Verify on RustChain](https://rustchain.org/bcos/)_"""
+
+# Write comment to temp file to handle newlines properly
+with open('/tmp/bcos_comment.txt', 'w') as f:
+    f.write(comment)
+
+print(f"Comment ready for PR #{PR_NUMBER}")
+PYEOF
+
+            COMMENT_CONTENT=$(cat /tmp/bcos_comment.txt | python3 -c "import sys,json; print(json.dumps(sys.stdin.read()))" )
+            curl -s -X POST \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
+              -H "Authorization: token ${GITHUB_TOKEN}" \
+              -H "Content-Type: application/json" \
+              -d "{\"body\": $(cat /tmp/bcos_comment.txt | python3 -c 'import sys,json; print(json.dumps(sys.stdin.read()))') }"
+            echo "PR comment posted"
+          fi
+        fi
+        
+        # Anchor on merge
+        if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+          python3 << PYEOF
+import json, os, subprocess
+try:
+    with open(os.environ['GITHUB_EVENT_PATH']) as f:
+        e = json.load(f)
+    if e.get('action') == 'closed' and e.get('pull_request', {}).get('merged'):
+        print("PR merged — anchoring attestation...")
+        with open('bcos_report.json') as f:
+            r = json.load(f)
+        data = json.dumps({
+            'cert_id': r.get('cert_id', 'none'),
+            'repo': os.environ['GITHUB_REPOSITORY'],
+            'sha': os.environ['GITHUB_SHA'],
+            'tier': os.environ['INPUT_TIER'],
+            'trust_score': r.get('trust_score', 0),
+        })
+        with open('/tmp/attest.json', 'w') as f:
+            f.write(data)
+        subprocess.run(['curl', '-s', '-X', 'POST', os.environ.get('NODE_URL', 'https://50.28.86.131') + '/attest', '-H', 'Content-Type: application/json', '-d', '@/tmp/attest.json'], capture_output=True)
+        print("Attestation sent")
+except Exception as ex:
+    print(f"Attestation note: {ex}")
+PYEOF
+        fi
+EOF
